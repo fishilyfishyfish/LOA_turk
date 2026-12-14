@@ -228,7 +228,7 @@ body { background: var(--paper); color: var(--ink); font-family: var(--font); fo
 </dialog>
 
 <!-- bump ?v= whenever engine.js or characters.js changes: GitHub Pages may otherwise pair this page with a cached old copy -->
-<script src="engine.js?v=6"></script>
+<script src="engine.js?v=7"></script>
 <script src="characters.js?v=6"></script>
 <script>
 "use strict";
@@ -414,30 +414,60 @@ function armSlowTimer() {
 
 /* ---------------- engine in a background worker ---------------- */
 const WORKER_SRC = LoaEngine.toString() + `
-const E = LoaEngine({ ttBits: 20 });
-E.setWeights(${JSON.stringify(TUNED_WEIGHTS)});
+let E = null, IDX = 0, CTL = null;
+const W = ${JSON.stringify(TUNED_WEIGHTS)};
 onmessage = function (e) {
   const d = e.data;
+  if (d.init) { // several workers can share one table (see getWorker); idx 0 is the one that answers
+    IDX = d.idx; CTL = new Int32Array(d.ctl);
+    E = LoaEngine({ ttBits: 20, ttBuf: d.ttBuf, ctl: CTL }); E.setWeights(W);
+    return;
+  }
+  if (!E) { E = LoaEngine({ ttBits: 20 }); E.setWeights(W); }
   E.setStart();
   for (const m of d.moves) E.play(m);
-  postMessage({ id: d.id, info: E.think({ time: d.time, keepHistory: true }) });
+  if (IDX) { E.think({ helper: IDX, ctlId: d.id, keepHistory: true }); return; } // helpers just fill the shared table
+  const info = E.think({ time: d.time, keepHistory: true, ctlId: d.shared ? d.id : 0 });
+  if (CTL) Atomics.store(CTL, 0, 0); // tells the helpers to stop
+  postMessage({ id: d.id, info });
 };`;
-let worker = null, workerBroken = false, busy = null, reqId = 0, localE = null;
+let worker = null, helpers = [], ctl = null, workerBroken = false, busy = null, reqId = 0, localE = null;
+// With cross-origin isolation (sw.js adds the headers) the page can share one transposition table between a few
+// workers, which then search the same position together. Without it, one worker thinks alone, as before.
 function getWorker() {
   if (worker || workerBroken) return worker;
   try {
     worker = new Worker(URL.createObjectURL(new Blob([WORKER_SRC], { type: "text/javascript" })));
     worker.onmessage = (e) => done(e.data);
-    worker.onerror = () => { worker = null; workerBroken = true; if (busy) runLocal(busy); };
+    worker.onerror = () => { killWorker(); workerBroken = true; if (busy) runLocal(busy); };
+    if (self.crossOriginIsolated && typeof SharedArrayBuffer === "function") {
+      try {
+        const ttBuf = new SharedArrayBuffer(16 << 20), ctlBuf = new SharedArrayBuffer(16);
+        ctl = new Int32Array(ctlBuf);
+        const n = Math.max(0, Math.min(3, (navigator.hardwareConcurrency || 1) - 1));
+        const boot = (w, idx) => w.postMessage({ init: true, idx, ttBuf, ctl: ctlBuf });
+        boot(worker, 0);
+        for (let i = 1; i <= n; i++) {
+          const h = new Worker(URL.createObjectURL(new Blob([WORKER_SRC], { type: "text/javascript" })));
+          h.onerror = () => {}; // a helper that fails just leaves the others to carry on
+          boot(h, i); helpers.push(h);
+        }
+      } catch (e) { killHelpers(); }
+    }
   } catch (e) { worker = null; workerBroken = true; }
   return worker;
 }
+function killHelpers() { for (const h of helpers) h.terminate(); helpers = []; ctl = null; }
+function killWorker() { if (worker) worker.terminate(); worker = null; killHelpers(); }
 function send(req) {
   busy = req;
   req.t0 = Date.now();
   const w = getWorker();
-  if (w) w.postMessage({ id: req.id, moves: req.moves, time: req.time });
-  else runLocal(req);
+  if (w) {
+    if (ctl) Atomics.store(ctl, 0, req.id); // any search still running on an older id stops
+    w.postMessage({ id: req.id, moves: req.moves, time: req.time, shared: !!ctl });
+    if (!req.ponder) for (const h of helpers) h.postMessage({ id: req.id, moves: req.moves }); // pondering stays on one core
+  } else runLocal(req);
 }
 function runLocal(req) { // no worker available: think on the page itself (the page pauses meanwhile)
   if (!localE) { localE = LoaEngine({ ttBits: 18 }); localE.setWeights(TUNED_WEIGHTS); }
@@ -541,7 +571,7 @@ function stopReplay(quiet, endKey) {
 function newGame() {
   gameId++;
   clearTimeout(slowTimer); clearTimeout(chatTimer); clearTimeout(winTimer);
-  if (busy && !busy.ponder && worker) { worker.terminate(); worker = null; busy = null; } // don't wait out a 5 s think
+  if (busy && !busy.ponder && worker) { killWorker(); busy = null; } // don't wait out a 5 s think
   stopReplay(true);
   const hadMoves = moves.length > 0;
   started = false; moves = []; sel = -1;
@@ -830,7 +860,11 @@ resetBtn.addEventListener("click", () => {
 
 /* ---------------- works offline once opened ---------------- */
 if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
-  navigator.serviceWorker.register("sw.js").then(() => navigator.serviceWorker.ready).then(() => caches.open("turk")).then((c) => {
+  navigator.serviceWorker.register("sw.js").then(() => navigator.serviceWorker.ready).then((reg) => {
+    // the first visit is not cross-origin isolated yet (the worker adds the headers); reload once, before a game starts
+    if (!self.crossOriginIsolated && !started && !sessionStorage.getItem("coi")) { sessionStorage.setItem("coi", "1"); location.reload(); }
+    return caches.open("turk");
+  }).then((c) => {
     // keep this page's scripts (with their current ?v=) for offline, and drop copies with an older ?v=
     const want = [...document.querySelectorAll("script[src]")].map((s) => new URL(s.src, location.href).href);
     c.addAll(want);
