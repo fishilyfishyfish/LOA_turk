@@ -20,7 +20,7 @@ GitHub Pages 주소로 한 번 열면 폰 홈 화면에 앱처럼 추가할 수 
 
 ## 파일
 
-- `engine.js`: LOA 엔진. [loa-turk](https://github.com/fishilyfishyfish/loa-turk)의 `LoaEngine`과 자기대국으로 튜닝한 가중치를 그대로 떼어 왔다. 알파베타(PVS) 탐색, 치환표, 널무브, LMR, 반복 심화, 24개 항목 평가. 페이지가 이 함수로 Web Worker를 만들어서 생각하는 동안 화면이 멈추지 않는다.
+- `engine.js`: LOA 엔진. [loa-turk](https://github.com/fishilyfishyfish/loa-turk)의 `LoaEngine`과 자기대국으로 튜닝한 가중치를 떼어 와서 고쳤다. 알파베타(PVS) 탐색, 치환표, 널무브, LMR, 반복 심화. 평가는 24개 항목 선형식에 작은 신경망 보정을 더한다. 신경망은 칸마다 누구 말이 있는지만 입력으로 받고(은닉 128), 자기대국 4만 판의 약 90만 국면으로 학습했다. 가중치는 `TUNED_WEIGHTS.net`에 base64로 들어 있다. 페이지가 이 함수로 Web Worker를 만들어서 생각하는 동안 화면이 멈추지 않는다.
 - `characters.js`: 튀르크 생김새(SVG)와 대사 목록. 대사는 loa-turk에서 말풍선을 빼기 전(커밋 75777c8 직전)에 있던 목록에서 출발해, 판 위를 걸어 다니는 낙서라는 지금 모습에 맞게 고치고 더했다.
 - `index.html`: 판, 캐릭터, 말풍선, 대국 진행.
 - `sw.js`, `manifest.webmanifest`, `icons/`: 홈 화면 앱과 오프라인.
