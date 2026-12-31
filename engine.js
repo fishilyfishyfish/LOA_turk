@@ -190,10 +190,11 @@ function LoaEngine(opts) {
     return false;
   }
   // labels groups of side into LAB / GSIZE, returns group count
+  const LCONN = new Int32Array(3), LISO = new Int32Array(3);
   function label(side) {
     if (LABTAG[side] === posId) return LABG[side];
     const n = pcount[side], pl = plist[side], st = bump(), gb = side * 16;
-    let g = 0;
+    let g = 0, conn = 0, iso = 0;
     for (let i = 0; i < n; i++) {
       const s0 = pl[i];
       if (STAMP[s0] === st) continue;
@@ -203,12 +204,16 @@ function LoaEngine(opts) {
         const x = STK[--sp];
         for (let j = NBS[x], e = NBS[x + 1]; j < e; j++) {
           const y = NB[j];
-          if (board[y] === side && STAMP[y] !== st) { STAMP[y] = st; LAB[y] = g; STK[sp++] = y; size++; }
+          if (board[y] === side) {
+            conn++;
+            if (STAMP[y] !== st) { STAMP[y] = st; LAB[y] = g; STK[sp++] = y; size++; }
+          }
         }
       }
+      if (size === 1) iso++;
       GSIZE[gb + g++] = size;
     }
-    LABTAG[side] = posId; LABG[side] = g;
+    LABTAG[side] = posId; LABG[side] = g; LCONN[side] = conn; LISO[side] = iso;
     return g;
   }
   // result after a move made by `mover`: 1 mover wins, -1 mover loses, 2 draw, 0 nothing
@@ -222,7 +227,7 @@ function LoaEngine(opts) {
   }
   // can `side` win with one move right now (as if it were side's turn)?
   // Filter: the landing square must touch every group except (possibly) the mover's own singleton group.
-  const ADJ = new Int32Array(64), ADJS = new Int32Array(64), GOOD = new Int32Array(64);
+  const CAND = new Int8Array(64), ADJ = new Int32Array(64), ADJS = new Int32Array(64), GOOD = new Int32Array(64);
   let adjStamp = 0;
   function canWinNow(side) {
     const n = pcount[side];
@@ -233,11 +238,12 @@ function LoaEngine(opts) {
     const full = (1 << g) - 1, gb = side * 16, pl = plist[side];
     const st = ++adjStamp;
     // OR of neighbouring group bits for every square
+    let nc = 0;
     for (let i = 0; i < n; i++) {
       const s = pl[i], bit = 1 << LAB[s];
       for (let j = NBS[s], e = NBS[s + 1]; j < e; j++) {
         const t = NB[j];
-        if (ADJS[t] !== st) { ADJS[t] = st; ADJ[t] = bit; } else ADJ[t] |= bit;
+        if (ADJS[t] !== st) { ADJS[t] = st; ADJ[t] = bit; CAND[nc++] = t; } else ADJ[t] |= bit;
       }
     }
     // singleton groups mask
@@ -245,14 +251,11 @@ function LoaEngine(opts) {
     for (let k = 0; k < g; k++) if (GSIZE[gb + k] === 1) single |= 1 << k;
     // landing squares that could work for some mover
     let any = false;
-    for (let i = 0; i < n; i++) {
-      const s = pl[i];
-      for (let j = NBS[s], e = NBS[s + 1]; j < e; j++) {
-        const t = NB[j];
-        if (board[t] === side || GOOD[t] === st) continue;
-        const m = ADJ[t], miss = full & ~m;
-        if (miss === 0 || ((miss & (miss - 1)) === 0 && (miss & single))) { GOOD[t] = st; any = true; }
-      }
+    for (let c = 0; c < nc; c++) {
+      const t = CAND[c];
+      if (board[t] === side) continue;
+      const miss = full & ~ADJ[t];
+      if (miss === 0 || ((miss & (miss - 1)) === 0 && (miss & single))) { GOOD[t] = st; any = true; }
     }
     if (!any) return false;
     const opp = 3 - side;
@@ -294,7 +297,8 @@ function LoaEngine(opts) {
   }
 
   /* ---------------- evaluation ---------------- */
-  const QW = new Int8Array(81), QS = new Int32Array(81);
+  const RM = new Int32Array(8), POP7 = new Int8Array(128);
+  for (let i = 1; i < 128; i++) POP7[i] = POP7[i >> 1] + (i & 1);
   const MBUF = new Int32Array(256);
   let useMobility = true;
   // writes NF raw features for `side` into F at offset off
@@ -303,9 +307,10 @@ function LoaEngine(opts) {
     const n = pcount[side], pl = plist[side];
     if (n === 0) return;
     let sr = 0, sc = 0, minR = 9, maxR = -1, minC = 9, maxC = -1;
+    RM[0] = RM[1] = RM[2] = RM[3] = RM[4] = RM[5] = RM[6] = RM[7] = 0;
     for (let i = 0; i < n; i++) {
       const s = pl[i], r = s >> 3, c = s & 7;
-      sr += r; sc += c;
+      sr += r; sc += c; RM[r] |= 1 << c;
       if (r < minR) minR = r; if (r > maxR) maxR = r;
       if (c < minC) minC = c; if (c > maxC) maxC = c;
       F[off + CLS[s]] += 1;
@@ -323,24 +328,16 @@ function LoaEngine(opts) {
     const g = label(side);
     F[off + 12] = g - 1;
     F[off + 21] = (g - 1) * (g - 1);
-    // neighbours, isolated, quads
-    let iso = 0, conn = 0, quads = 0;
-    const st = bump();
-    for (let i = 0; i < n; i++) {
-      const s = pl[i], r = s >> 3, c = s & 7;
-      let nb = 0;
-      for (let j = NBS[s], e = NBS[s + 1]; j < e; j++) if (board[NB[j]] === side) nb++;
-      conn += nb; if (!nb) iso++;
-      // windows with top-left (r-1..r, c-1..c), index (wr+1)*9+(wc+1)
-      const w0 = r * 9 + c; // window (r-1,c-1)
-      for (let q = 0; q < 4; q++) {
-        const w = w0 + (q & 1) + (q >> 1) * 9;
-        if (QS[w] !== st) { QS[w] = st; QW[w] = 0; }
-        if (++QW[w] === 3) quads++;
-      }
+    // isolated / neighbour pairs come from label(); quads from row bitmasks
+    let quads = 0;
+    for (let r = 0; r < 7; r++) {
+      const a = RM[r], b = RM[r + 1];
+      if (!a || !b) continue;
+      const p1 = a >> 1, p3 = b >> 1;
+      quads += POP7[((a & p1 & b) | (a & p1 & p3) | (a & b & p3) | (p1 & b & p3)) & 127];
     }
-    F[off + 13] = iso;
-    F[off + 14] = conn / 2;
+    F[off + 13] = LISO[side];
+    F[off + 14] = LCONN[side] / 2;
     F[off + 15] = quads;
     F[off + 16] = (maxR - minR + 1) * (maxC - minC + 1) - n;
     F[off + 17] = Math.max(Math.abs(sr / n - 3.5), Math.abs(sc / n - 3.5));
@@ -451,18 +448,23 @@ function LoaEngine(opts) {
 
   /* ---------------- transposition table ---------------- */
   const TT_BITS = opts.ttBits || 20, TT_SIZE = 1 << TT_BITS, TT_MASK = TT_SIZE - 1;
-  const TK = new Int32Array(TT_SIZE), TV = new Int32Array(TT_SIZE); // TV = check hash h1
-  const TM = new Int16Array(TT_SIZE), TSC = new Int16Array(TT_SIZE);
-  const TD = new Int8Array(TT_SIZE), TF = new Int8Array(TT_SIZE), TG = new Int8Array(TT_SIZE);
+  // Entries are 4 Int32: [h1^d1, h2^d2, d1, d2]. A torn read (another thread wrote half of it) fails the key check,
+  // so the table can live in a SharedArrayBuffer shared by several searching workers without locks.
+  const TT = opts.ttBuf ? new Int32Array(opts.ttBuf) : new Int32Array(TT_SIZE * 4);
+  const CTL = opts.ctl || null; // shared Int32Array: CTL[0] is the id of the search helpers should keep running
+  let ctlId = 0;
   let gen = 0;
   const EXACT = 1, LOWER = 2, UPPER = 3;
   let ttHitMove = 0, ttHitScore = 0, ttHitDepth = -1, ttHitFlag = 0;
   function ttProbe(ply) {
-    const b = h1 & TT_MASK & ~1;
-    for (let i = b; i < b + 2; i++) {
-      if (TF[i] && TK[i] === h2 && TV[i] === h1) {
-        ttHitMove = TM[i]; ttHitDepth = TD[i]; ttHitFlag = TF[i];
-        let s = TSC[i];
+    const b = (h1 & TT_MASK & ~1) << 2;
+    for (let i = b; i < b + 8; i += 4) {
+      const d1 = TT[i + 2];
+      if ((d1 >> 14 & 3) && (TT[i] ^ d1) === h1) {
+        const d2 = TT[i + 3];
+        if ((TT[i + 1] ^ d2) !== h2) continue;
+        ttHitMove = d1 & 0x3fff; ttHitFlag = d1 >> 14 & 3; ttHitDepth = (d1 >> 16 & 127) - 64;
+        let s = d2;
         if (s >= MATE_BOUND) s -= ply; else if (s <= -MATE_BOUND) s += ply;
         ttHitScore = s;
         return true;
@@ -472,17 +474,24 @@ function LoaEngine(opts) {
     return false;
   }
   function ttStore(ply, depth, flag, score, move) {
-    const b = h1 & TT_MASK & ~1;
-    let i;
-    if (TF[b] && TK[b] === h2 && TV[b] === h1) i = b;
-    else if (TF[b + 1] && TK[b + 1] === h2 && TV[b + 1] === h1) i = b + 1;
-    else if (!TF[b] || TG[b] !== gen || TD[b] <= depth) i = b;
-    else i = b + 1;
+    const b = (h1 & TT_MASK & ~1) << 2;
+    let i = -1, odd = b, oddD = 0;
+    for (let k = b; k < b + 8; k += 4) {
+      const d1 = TT[k + 2];
+      if ((d1 >> 14 & 3) && (TT[k] ^ d1) === h1 && (TT[k + 1] ^ TT[k + 3]) === h2) {
+        i = k; if (!move) move = d1 & 0x3fff; break;
+      }
+    }
+    if (i < 0) {
+      const d1 = TT[b + 2];
+      if (!(d1 >> 14 & 3) || (d1 >> 23 & 127) !== gen || (d1 >> 16 & 127) - 64 <= depth) i = b; else i = b + 4;
+    }
     if (score >= MATE_BOUND) score += ply; else if (score <= -MATE_BOUND) score -= ply;
-    if (TK[i] === h2 && TV[i] === h1 && !move) move = TM[i];
-    TK[i] = h2; TV[i] = h1; TM[i] = move; TSC[i] = score; TD[i] = depth; TF[i] = flag; TG[i] = gen;
+    const dd = depth < -64 ? 0 : depth > 63 ? 127 : depth + 64;
+    const d1 = (move & 0x3fff) | (flag << 14) | (dd << 16) | (gen << 23), d2 = score;
+    TT[i] = h1 ^ d1; TT[i + 1] = h2 ^ d2; TT[i + 2] = d1; TT[i + 3] = d2;
   }
-  function ttClear() { TF.fill(0); }
+  function ttClear() { TT.fill(0); }
 
   /* ---------------- search ---------------- */
   const MV = [], SC = [];
@@ -506,6 +515,7 @@ function LoaEngine(opts) {
   function checkStop() {
     if (maxNodes && nodes >= maxNodes) stopped = true;
     else if (deadline && Date.now() >= deadline) stopped = true;
+    else if (CTL && Atomics.load(CTL, 0) !== ctlId) stopped = true;
   }
 
   function orderMoves(n, ply, ttMove) {
@@ -699,13 +709,14 @@ function LoaEngine(opts) {
     useMobility = P.mobility;
     evalMode = P.evalMode;
     const t0 = Date.now();
+    ctlId = cfg.ctlId || 0;
     const timeMs = cfg.time || 0;
     maxNodes = cfg.nodes || 0;
     deadline = timeMs ? t0 + timeMs : 0;
     const softMs = timeMs ? timeMs * (cfg.soft || 0.5) : 0;
     const maxDepth = cfg.depth || 64;
     nodes = 0; stopped = false; selDepth = 0;
-    gen = (gen + 1) & 127;
+    gen = cfg.ctlId ? cfg.ctlId & 127 : (gen + 1) & 127; // helpers and the lead share one id, so their table entries count as the same age
     if (cfg.clearTT) ttClear();
     if (!cfg.keepHistory) { HISTO.fill(0); KIL.fill(0); }
     else for (let i = 0; i < HISTO.length; i++) HISTO[i] >>= 2;
@@ -735,6 +746,7 @@ function LoaEngine(opts) {
     if (cfg.multi > 1) return thinkMulti(cfg, root, n, rs, t0, softMs, maxDepth, info);
     let bestMove = root[0], bestScore = -INF, prevScore = 0, stable = 0, lastPV = [root[0]];
     for (let d = 1; d <= maxDepth; d++) {
+      if (cfg.helper && d > 2 && (d + cfg.helper) % 3 === 0) continue;
       rootDepth = d;
       let alpha, beta, delta = 40;
       if (P.aspiration && d >= 4 && Math.abs(prevScore) < MATE_BOUND) { alpha = prevScore - delta; beta = prevScore + delta; }
